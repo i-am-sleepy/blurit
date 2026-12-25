@@ -23,12 +23,18 @@ class Blur : AccessibilityService() {
     @Volatile private var running = true
     @Volatile private var detecting = false
     private val loop = Runnable { tick() }
+    // Reused model input; same size in portrait and landscape.
+    private val input = java.nio.ByteBuffer.allocateDirect(256 * 576 * 12).order(java.nio.ByteOrder.nativeOrder()).asFloatBuffer()
+    @Volatile private var idle = 0
+    @Volatile private var shown = false
+    private var misses = 0
+    private var covered = emptyList<RectF>()
 
     companion object { @Volatile var on = false; @Volatile var dump = "" }
     private fun locked() = getSystemService(android.app.KeyguardManager::class.java).isKeyguardLocked
 
     override fun onServiceConnected() {
-        val o = OrtSession.SessionOptions().apply { setIntraOpNumThreads(3) }
+        val o = OrtSession.SessionOptions().apply { setIntraOpNumThreads(3); addConfigEntry("session.intra_op.allow_spinning", "0") }
         net = env.createSession(assets.open("det.onnx").readBytes(), o)
         view = Boxes(this)
         getSystemService(WindowManager::class.java).addView(view, WindowManager.LayoutParams(-1, -1,
@@ -45,7 +51,7 @@ class Blur : AccessibilityService() {
 
     private fun next(ms: Long) { if (running) { main.removeCallbacks(loop); main.postDelayed(loop, ms) } }
 
-    private fun clear() { last = IntArray(0); view.show(emptyList()) }
+    private fun clear() { last = IntArray(0); shown = false; view.show(emptyList()) }
 
     private fun tick() {
         val p = prefs()
@@ -63,7 +69,7 @@ class Blur : AccessibilityService() {
         val start = SystemClock.uptimeMillis()
         takeScreenshotOfWindow(root.windowId, work, object : TakeScreenshotCallback {
             override fun onSuccess(s: ScreenshotResult) {
-                try { analyse(s, area) } finally { next(maxOf(30, wait - (SystemClock.uptimeMillis() - start))) }
+                try { analyse(s, area) } finally { next(maxOf(30, (if (idle > 4) maxOf(wait, 900L) else wait) - (SystemClock.uptimeMillis() - start))) }
             }
             override fun onFailure(e: Int) {
                 val secure = p.getInt("secure2", 0)
@@ -95,21 +101,25 @@ class Blur : AccessibilityService() {
             if (label != null && label.length == 1 && label[0] in '1'..'9') digits.add(label[0])
             val r = Rect().also { n.getBoundsInScreen(it) }
             info.append("${n.className?.toString()?.substringAfterLast('.')} $id ${r.toShortString()} ${n.childCount}\n")
-            val picture = n.childCount == 0 && !name.contains("button") &&
-                listOf("image", "photo", "avatar", "picture", "thumb").any { it in name }
-            // Small square profile pictures are often reported as buttons or wrappers.
-            val avatar = r.width() <= smallest * 3 && kotlin.math.abs(r.width() - r.height()) <= r.width() / 5 &&
-                listOf("photo", "avatar", "picture", "pfp", "profile", "contact_selector").any { it in id }
-            if ((picture || avatar) && r.width() >= smallest && r.height() >= smallest) found.add(RectF(r))
+            val before = found.size
             for (i in 0 until n.childCount) n.getChild(i)?.let { walk(it) }
+            if (found.size > before) return // the inner picture fits tighter than its wrapper
+            val dp = smallest / 28
+            val face = listOf("photo", "avatar", "profile", "pfp", "contact_selector").any { it in id }
+            val round = face && r.width() <= 84 * dp && kotlin.math.abs(r.width() - r.height()) <= r.width() / 5
+            val icon = listOf("icon", "btn", "button", "badge", "indicator", "tick", "emoji", "action", "menu").any { it in name }
+            val picture = n.childCount == 0 && !icon && listOf("image", "photo", "avatar", "picture", "thumb").any { it in name }
+            val min = if (round) 24 * dp else 40 * dp
+            if ((round || picture) && r.width() >= min && r.height() >= min) found.add(if (round) Oval(r) else RectF(r))
         }
         walk(root)
         if (found.isEmpty() && wholeIfNone) found.add(RectF(area))
         if (secret || digits.size == 9) found.clear() // never cover a verification screen
         dump = info.toString()
         last = IntArray(0)
+        val same = found == covered; covered = found
         main.post { view.show(found) }
-        next(250)
+        next(if (same) 600 else 250)
     }
 
     private fun analyse(s: ScreenshotResult, area: Rect) {
@@ -119,28 +129,41 @@ class Blur : AccessibilityService() {
         val soft = Bitmap.wrapHardwareBuffer(buffer, s.colorSpace)!!.copy(Bitmap.Config.ARGB_8888, false)
         buffer.close()
         val small = Bitmap.createScaledBitmap(soft, W, H, true)
+        soft.recycle()
         val px = IntArray(W * H).also { small.getPixels(it, 0, W, 0, 0, W, H) }
-        if (px.contentEquals(last)) return
+        if (!changed(px)) { idle++; return }
+        idle = 0
         last = px
         val found = detect(px).map { RectF(
             area.left + it.left * area.width() / W, area.top + it.top * area.height() / H,
             area.left + it.right * area.width() / W, area.top + it.bottom * area.height() / H) }
+        if (found.isEmpty() && shown && misses++ == 0) { last = IntArray(0); return } // ride out one missed frame
+        misses = 0; shown = found.isNotEmpty()
         val tiny = Bitmap.createScaledBitmap(small, W / 10, H / 10, true)
         main.post { view.show(found, tiny, area) }
+    }
+
+    // Ignores tiny changes (clock, cursor) so the model only runs when something real moved.
+    private fun changed(px: IntArray): Boolean {
+        val old = last
+        if (old.size != px.size) return true
+        var n = 0
+        for (i in px.indices step 2) if (kotlin.math.abs((px[i] shr 8 and 255) - (old[i] shr 8 and 255)) > 12) n++
+        return n > px.size / 1000
     }
 
     private fun detect(px: IntArray): List<RectF> {
         val n = W * H
         val sens = floatArrayOf(0.25f, 0.15f, 0.4f)[prefs().getInt("sens", 0)]
         val grow = floatArrayOf(0.54f, 0.5f, 0.65f)[prefs().getInt("size", 0)]
-        val f = FloatArray(n * 3)
+        val f = input
         for (i in 0 until n) {
             val p = px[i]
-            f[i] = (p shr 16 and 255) / 255f; f[n + i] = (p shr 8 and 255) / 255f; f[2 * n + i] = (p and 255) / 255f
+            f.put(i, (p shr 16 and 255) / 255f); f.put(n + i, (p shr 8 and 255) / 255f); f.put(2 * n + i, (p and 255) / 255f)
         }
         // Boxes are opaque and one colour, so overlaps need no de-duplication.
         val found = ArrayList<RectF>()
-        OnnxTensor.createTensor(env, FloatBuffer.wrap(f), longArrayOf(1, 3, H.toLong(), W.toLong())).use { t ->
+        OnnxTensor.createTensor(env, f, longArrayOf(1, 3, H.toLong(), W.toLong())).use { t ->
             net.run(mapOf("images" to t)).use { res ->
                 @Suppress("UNCHECKED_CAST")
                 val o = (res[0].value as Array<Array<FloatArray>>)[0]
@@ -156,6 +179,8 @@ class Blur : AccessibilityService() {
 
     override fun onAccessibilityEvent(e: AccessibilityEvent) {
         if (!::view.isInitialized) return
+        val slow = idle > 4; idle = 0
+        if (slow) next(30) // something happened, stop idling
         if (e.eventType == AccessibilityEvent.TYPE_VIEW_SCROLLED) {
             val dx = e.scrollDeltaX; val dy = e.scrollDeltaY
             if (dx == -1 && dy == -1) return
@@ -179,7 +204,7 @@ class Blur : AccessibilityService() {
         private val paint = Paint().apply { isFilterBitmap = false }
         // Stand-in mosaic for protected screens, where there are no pixels to pixelate.
         private val noise = Bitmap.createBitmap(IntArray(36) { val v = 50 + it * 37 % 90; Color.rgb(v, v, v) }, 6, 6, Bitmap.Config.ARGB_8888)
-        fun show(b: List<RectF>, t: Bitmap? = null, a: Rect? = null) { boxes = b; tiny = t; a?.let { area.set(it) }; invalidate() }
+        fun show(b: List<RectF>, t: Bitmap? = null, a: Rect? = null) { if (t == null && tiny == null && b == boxes) return; boxes = b; tiny = t; a?.let { area.set(it) }; invalidate() }
         fun add(r: RectF) { boxes = boxes + r; invalidate() }
         fun shift(dx: Int, dy: Int) { boxes.forEach { it.offset(-dx.toFloat(), -dy.toFloat()) }; invalidate() }
         override fun onDraw(c: Canvas) {
@@ -189,6 +214,8 @@ class Blur : AccessibilityService() {
             paint.color = intArrayOf(Color.rgb(60, 60, 60), Color.BLACK, Color.WHITE, Color.rgb(60, 60, 60))[style]
             val t = tiny
             for (b in boxes) {
+                c.save()
+                if (b is Oval) c.clipPath(android.graphics.Path().apply { addOval(b, android.graphics.Path.Direction.CW) })
                 c.drawRect(b, paint)
                 if (style == 3 && t == null) c.drawBitmap(noise, null, b, paint)
                 if (style == 3 && t != null) {
@@ -196,7 +223,10 @@ class Blur : AccessibilityService() {
                     c.drawBitmap(t, Rect(((b.left - area.left) * sx).toInt(), ((b.top - area.top) * sy).toInt(),
                         ceil((b.right - area.left) * sx).toInt(), ceil((b.bottom - area.top) * sy).toInt()), b, paint)
                 }
+                c.restore()
             }
         }
     }
 }
+
+private class Oval(r: Rect) : RectF(r)
