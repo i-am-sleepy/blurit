@@ -1,0 +1,3 @@
+<accessibility-service xmlns:android="http://schemas.android.com/apk/res/android"
+  android:accessibilityEventTypes="typeViewScrolled|typeWindowStateChanged" android:accessibilityFeedbackType="feedbackGeneric"
+  android:canRetrieveWindowContent="true" android:canTakeScreenshot="true" android:notificationTimeout="0"/>

@@ -1,5 +1,0 @@
-<resources>
-    <style name="Theme.HalalBlur" parent="android:Theme.Material.Light.NoActionBar">
-        <item name="android:windowBackground">@color/paper</item>
-    </style>
-</resources>

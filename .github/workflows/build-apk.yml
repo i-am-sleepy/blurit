@@ -2,7 +2,7 @@ name: Build APK
 
 on:
   push:
-    branches: [main]
+    branches: [lite]
   workflow_dispatch:
 
 permissions:
@@ -37,14 +37,22 @@ jobs:
           printf 'storeFile=release.jks\nstorePassword=%s\nkeyAlias=blurit\nkeyPassword=%s\n' \
             "$KEYSTORE_PASSWORD" "$KEYSTORE_PASSWORD" > keystore.properties
 
+      - name: Export detector
+        run: |
+          pip install -q torch torchvision --index-url https://download.pytorch.org/whl/cpu
+          pip install -q ultralytics onnx onnxslim onnxruntime
+          curl -sLO https://github.com/ultralytics/assets/releases/download/v8.3.0/yolov8n-oiv7.pt
+          mkdir -p app/src/main/assets
+          python tools/export.py
+
       - name: Build
         run: ./gradlew assembleRelease --console=plain
 
-      - name: Publish to the latest-build release
+      - name: Publish to the lite-build release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          cp app/build/outputs/apk/release/app-arm64-v8a-release.apk blurit-arm64.apk
-          gh release delete latest-build --cleanup-tag --yes -R "$GITHUB_REPOSITORY" || true
-          gh release create latest-build blurit-arm64.apk -R "$GITHUB_REPOSITORY" \
-            --target "$GITHUB_SHA" --title "Latest build" --notes "Built from $GITHUB_SHA"
+          cp app/build/outputs/apk/release/app-release.apk blurit-lite.apk
+          gh release delete lite-build --cleanup-tag --yes -R "$GITHUB_REPOSITORY" || true
+          gh release create lite-build blurit-lite.apk -R "$GITHUB_REPOSITORY" \
+            --target "$GITHUB_SHA" --title "Lite build" --notes "Built from $GITHUB_SHA"
