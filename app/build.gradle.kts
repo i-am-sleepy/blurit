@@ -6,7 +6,7 @@ android {
     namespace = "lite"
     compileSdk = 36
     defaultConfig {
-        applicationId = "com.blurit.lite"; minSdk = 34; targetSdk = 36; versionCode = 2; versionName = "lite2"
+        applicationId = "com.blurit.lite"; minSdk = 34; targetSdk = 36; versionCode = 3; versionName = "lite3"
         ndk { abiFilters += "arm64-v8a" }
     }
     signingConfigs { create("r") {

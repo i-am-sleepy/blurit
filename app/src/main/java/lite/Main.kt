@@ -25,7 +25,10 @@ class Main : Activity() {
         button("Turn on in Accessibility") { startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)) }
         button("Add Quick Settings tile") {
             getSystemService(StatusBarManager::class.java).requestAddTileService(ComponentName(this, PauseTile::class.java),
-                "Blurit", Icon.createWithResource(this, android.R.drawable.ic_menu_view), mainExecutor) {}
+                "Blurit", Icon.createWithResource(this, R.drawable.tile), mainExecutor) {}
+        }
+        button("Copy screen info") {
+            getSystemService(ClipboardManager::class.java).setPrimaryClip(ClipData.newPlainText("screen", Blur.dump))
         }
         choice("Other apps", "other", "Detect people", "Off")
         choice("Sensitivity", "sens", "Normal", "High", "Low")

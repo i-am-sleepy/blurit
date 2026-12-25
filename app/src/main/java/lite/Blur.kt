@@ -10,8 +10,8 @@ import kotlin.math.ceil
 import java.nio.FloatBuffer
 import java.util.concurrent.Executors
 
-private const val W = 256
-private const val H = 576
+private var W = 256
+private var H = 576
 
 class Blur : AccessibilityService() {
     private val work = Executors.newSingleThreadExecutor()
@@ -24,7 +24,8 @@ class Blur : AccessibilityService() {
     @Volatile private var detecting = false
     private val loop = Runnable { tick() }
 
-    companion object { @Volatile var on = false }
+    companion object { @Volatile var on = false; @Volatile var dump = "" }
+    private fun locked() = getSystemService(android.app.KeyguardManager::class.java).isKeyguardLocked
 
     override fun onServiceConnected() {
         val o = OrtSession.SessionOptions().apply { setIntraOpNumThreads(3) }
@@ -53,7 +54,7 @@ class Blur : AccessibilityService() {
         var mode = p.getInt("app:$pkg", 0) // 0 default, 1 off, 2 detect, 3 pictures
         if (mode == 0) mode = if (p.getInt("other", 0) == 0) 2 else 1
         detecting = false
-        if (root == null || pkg == packageName || mode == 1 || p.getBoolean("paused", false) ||
+        if (root == null || pkg == packageName || mode == 1 || locked() || p.getBoolean("paused", false) ||
             !getSystemService(PowerManager::class.java).isInteractive) { clear(); return next(600) }
         val area = Rect().also { root.getBoundsInScreen(it) }
         if (mode == 3) return cover(root, area, false)
@@ -80,24 +81,36 @@ class Blur : AccessibilityService() {
         val found = ArrayList<RectF>()
         val smallest = 28 * resources.displayMetrics.density
         var budget = 800
+        var secret = false
+        val info = StringBuilder("${root.packageName}\n")
         fun walk(n: AccessibilityNodeInfo) {
             if (budget-- <= 0 || !n.isVisibleToUser) return
-            val name = "${n.className} ${n.viewIdResourceName?.substringAfter('/')}".lowercase()
-            if (n.childCount == 0 && !name.contains("button") &&
-                listOf("image", "photo", "avatar", "picture", "thumb").any { it in name }) {
-                val r = Rect().also { n.getBoundsInScreen(it) }
-                if (r.width() >= smallest && r.height() >= smallest) found.add(RectF(r))
-            }
+            if (n.isPassword) secret = true
+            val id = n.viewIdResourceName?.substringAfter('/')?.lowercase() ?: ""
+            val name = "${n.className} $id".lowercase()
+            val r = Rect().also { n.getBoundsInScreen(it) }
+            info.append("${n.className?.toString()?.substringAfterLast('.')} $id ${r.toShortString()} ${n.childCount}\n")
+            val picture = n.childCount == 0 && !name.contains("button") &&
+                listOf("image", "photo", "avatar", "picture", "thumb").any { it in name }
+            // Small square profile pictures are often reported as buttons or wrappers.
+            val avatar = r.width() <= smallest * 3 && kotlin.math.abs(r.width() - r.height()) <= r.width() / 5 &&
+                listOf("photo", "avatar", "picture", "pfp", "profile", "contact_selector").any { it in id }
+            if ((picture || avatar) && r.width() >= smallest && r.height() >= smallest) found.add(RectF(r))
             for (i in 0 until n.childCount) n.getChild(i)?.let { walk(it) }
         }
         walk(root)
         if (found.isEmpty() && wholeIfNone) found.add(RectF(area))
+        if (secret) found.clear() // never cover a password screen
+        dump = info.toString()
+        last = IntArray(0)
         main.post { view.show(found) }
         next(250)
     }
 
     private fun analyse(s: ScreenshotResult, area: Rect) {
         val buffer = s.hardwareBuffer
+        val wide = area.width() > area.height()
+        W = if (wide) 576 else 256; H = if (wide) 256 else 576
         val soft = Bitmap.wrapHardwareBuffer(buffer, s.colorSpace)!!.copy(Bitmap.Config.ARGB_8888, false)
         buffer.close()
         val small = Bitmap.createScaledBitmap(soft, W, H, true)
@@ -107,7 +120,7 @@ class Blur : AccessibilityService() {
         val found = detect(px).map { RectF(
             area.left + it.left * area.width() / W, area.top + it.top * area.height() / H,
             area.left + it.right * area.width() / W, area.top + it.bottom * area.height() / H) }
-        val tiny = Bitmap.createScaledBitmap(small, 27, 60, true)
+        val tiny = Bitmap.createScaledBitmap(small, W / 10, H / 10, true)
         main.post { view.show(found, tiny, area) }
     }
 
@@ -148,7 +161,8 @@ class Blur : AccessibilityService() {
                 if (dy > 0) r.top = maxOf(r.top, r.bottom - dy) else r.bottom = minOf(r.bottom, r.top - dy)
                 view.add(r)
             }
-        } else if (e.packageName != packageName) last = IntArray(0)
+        } else if (locked()) view.show(emptyList())
+        else if (e.packageName != packageName) last = IntArray(0)
     }
     override fun onInterrupt() {}
     override fun onDestroy() { on = false; running = false; main.removeCallbacksAndMessages(null); super.onDestroy() }
@@ -158,6 +172,8 @@ class Blur : AccessibilityService() {
         private var tiny: Bitmap? = null
         private val area = RectF()
         private val paint = Paint().apply { isFilterBitmap = false }
+        // Stand-in mosaic for protected screens, where there are no pixels to pixelate.
+        private val noise = Bitmap.createBitmap(IntArray(36) { val v = 50 + it * 37 % 90; Color.rgb(v, v, v) }, 6, 6, Bitmap.Config.ARGB_8888)
         fun show(b: List<RectF>, t: Bitmap? = null, a: Rect? = null) { boxes = b; tiny = t; a?.let { area.set(it) }; invalidate() }
         fun add(r: RectF) { boxes = boxes + r; invalidate() }
         fun shift(dx: Int, dy: Int) { boxes.forEach { it.offset(-dx.toFloat(), -dy.toFloat()) }; invalidate() }
@@ -169,6 +185,7 @@ class Blur : AccessibilityService() {
             val t = tiny
             for (b in boxes) {
                 c.drawRect(b, paint)
+                if (style == 3 && t == null) c.drawBitmap(noise, null, b, paint)
                 if (style == 3 && t != null) {
                     val sx = t.width / area.width(); val sy = t.height / area.height()
                     c.drawBitmap(t, Rect(((b.left - area.left) * sx).toInt(), ((b.top - area.top) * sy).toInt(),
