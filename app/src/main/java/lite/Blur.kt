@@ -5,6 +5,8 @@ import android.graphics.*
 import android.os.*
 import android.view.*
 import android.view.accessibility.AccessibilityEvent
+import android.view.accessibility.AccessibilityNodeInfo
+import kotlin.math.ceil
 import java.nio.FloatBuffer
 import java.util.concurrent.Executors
 
@@ -17,8 +19,12 @@ class Blur : AccessibilityService() {
     private val env = OrtEnvironment.getEnvironment()
     private lateinit var net: OrtSession
     private lateinit var view: Boxes
-    private var last = IntArray(0)
+    @Volatile private var last = IntArray(0)
     @Volatile private var running = true
+    @Volatile private var detecting = false
+    private val loop = Runnable { tick() }
+
+    companion object { @Volatile var on = false }
 
     override fun onServiceConnected() {
         val o = OrtSession.SessionOptions().apply { setIntraOpNumThreads(3) }
@@ -32,44 +38,83 @@ class Blur : AccessibilityService() {
                 layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
                 fitInsetsTypes = 0
             })
+        on = true
         tick()
     }
 
-    private fun next(ms: Long) { if (running) main.postDelayed(::tick, ms) }
+    private fun next(ms: Long) { if (running) { main.removeCallbacks(loop); main.postDelayed(loop, ms) } }
+
+    private fun clear() { last = IntArray(0); view.show(emptyList()) }
 
     private fun tick() {
+        val p = prefs()
         val root = rootInActiveWindow
-        if (root == null || !getSystemService(PowerManager::class.java).isInteractive) {
-            view.show(emptyList()); last = IntArray(0); return next(700)
-        }
+        val pkg = root?.packageName?.toString()
+        var mode = p.getInt("app:$pkg", 0) // 0 default, 1 off, 2 detect, 3 pictures
+        if (mode == 0) mode = if (p.getInt("other", 0) == 0) 2 else 1
+        detecting = false
+        if (root == null || pkg == packageName || mode == 1 || p.getBoolean("paused", false) ||
+            !getSystemService(PowerManager::class.java).isInteractive) { clear(); return next(600) }
         val area = Rect().also { root.getBoundsInScreen(it) }
+        if (mode == 3) return cover(root, area, false)
+        detecting = true
+        val wait = longArrayOf(340, 600, 1200)[p.getInt("speed", 0)]
         val start = SystemClock.uptimeMillis()
         takeScreenshotOfWindow(root.windowId, work, object : TakeScreenshotCallback {
             override fun onSuccess(s: ScreenshotResult) {
-                try {
-                    val hw = Bitmap.wrapHardwareBuffer(s.hardwareBuffer, s.colorSpace)!!
-                    val soft = hw.copy(Bitmap.Config.ARGB_8888, false)
-                    val small = Bitmap.createScaledBitmap(soft, W, H, true)
-                    val px = IntArray(W * H).also { small.getPixels(it, 0, W, 0, 0, W, H) }
-                    s.hardwareBuffer.close()
-                    if (!px.contentEquals(last)) {
-                        last = px
-                        val found = detect(px).map { RectF(
-                            area.left + it.left * area.width() / W, area.top + it.top * area.height() / H,
-                            area.left + it.right * area.width() / W, area.top + it.bottom * area.height() / H) }
-                        main.post { view.show(found) }
-                    }
-                } finally { next(maxOf(30, 340 - (SystemClock.uptimeMillis() - start))) }
+                try { analyse(s, area) } finally { next(maxOf(30, wait - (SystemClock.uptimeMillis() - start))) }
             }
             override fun onFailure(e: Int) {
-                if (e != ERROR_TAKE_SCREENSHOT_INTERVAL_TIME_SHORT) main.post { view.show(emptyList()); last = IntArray(0) }
-                next(400)
+                val secure = p.getInt("secure", 0)
+                if (e == ERROR_TAKE_SCREENSHOT_SECURE_WINDOW && secure != 2) cover(root, area, secure == 1)
+                else {
+                    if (e != ERROR_TAKE_SCREENSHOT_INTERVAL_TIME_SHORT) main.post { clear() }
+                    next(400)
+                }
             }
         })
     }
 
+    // Covers picture views by position only; used where the screen is not (or cannot be) captured.
+    private fun cover(root: AccessibilityNodeInfo, area: Rect, wholeIfNone: Boolean) = work.execute {
+        val found = ArrayList<RectF>()
+        val smallest = 28 * resources.displayMetrics.density
+        var budget = 800
+        fun walk(n: AccessibilityNodeInfo) {
+            if (budget-- <= 0 || !n.isVisibleToUser) return
+            val name = "${n.className} ${n.viewIdResourceName?.substringAfter('/')}".lowercase()
+            if (n.childCount == 0 && !name.contains("button") &&
+                listOf("image", "photo", "avatar", "picture", "thumb").any { it in name }) {
+                val r = Rect().also { n.getBoundsInScreen(it) }
+                if (r.width() >= smallest && r.height() >= smallest) found.add(RectF(r))
+            }
+            for (i in 0 until n.childCount) n.getChild(i)?.let { walk(it) }
+        }
+        walk(root)
+        if (found.isEmpty() && wholeIfNone) found.add(RectF(area))
+        main.post { view.show(found) }
+        next(250)
+    }
+
+    private fun analyse(s: ScreenshotResult, area: Rect) {
+        val buffer = s.hardwareBuffer
+        val soft = Bitmap.wrapHardwareBuffer(buffer, s.colorSpace)!!.copy(Bitmap.Config.ARGB_8888, false)
+        buffer.close()
+        val small = Bitmap.createScaledBitmap(soft, W, H, true)
+        val px = IntArray(W * H).also { small.getPixels(it, 0, W, 0, 0, W, H) }
+        if (px.contentEquals(last)) return
+        last = px
+        val found = detect(px).map { RectF(
+            area.left + it.left * area.width() / W, area.top + it.top * area.height() / H,
+            area.left + it.right * area.width() / W, area.top + it.bottom * area.height() / H) }
+        val tiny = Bitmap.createScaledBitmap(small, 27, 60, true)
+        main.post { view.show(found, tiny, area) }
+    }
+
     private fun detect(px: IntArray): List<RectF> {
         val n = W * H
+        val sens = floatArrayOf(0.25f, 0.15f, 0.4f)[prefs().getInt("sens", 0)]
+        val grow = floatArrayOf(0.54f, 0.5f, 0.65f)[prefs().getInt("size", 0)]
         val f = FloatArray(n * 3)
         for (i in 0 until n) {
             val p = px[i]
@@ -82,8 +127,8 @@ class Blur : AccessibilityService() {
                 @Suppress("UNCHECKED_CAST")
                 val o = (res[0].value as Array<Array<FloatArray>>)[0]
                 for (i in o[0].indices) {
-                    if (o[4][i] < 0.25f) continue
-                    val x = o[0][i]; val y = o[1][i]; val w = o[2][i] * 0.54f; val h = o[3][i] * 0.52f
+                    if (o[4][i] < sens) continue
+                    val x = o[0][i]; val y = o[1][i]; val w = o[2][i] * grow; val h = o[3][i] * grow
                     found.add(RectF(x - w, y - h, x + w, y + h))
                 }
             }
@@ -93,23 +138,43 @@ class Blur : AccessibilityService() {
 
     override fun onAccessibilityEvent(e: AccessibilityEvent) {
         if (!::view.isInitialized) return
-        if (e.eventType == AccessibilityEvent.TYPE_VIEW_SCROLLED) view.shift(e.scrollDeltaX, e.scrollDeltaY)
-        else if (e.packageName != packageName) last = IntArray(0)
+        if (e.eventType == AccessibilityEvent.TYPE_VIEW_SCROLLED) {
+            val dx = e.scrollDeltaX; val dy = e.scrollDeltaY
+            if (dx == -1 && dy == -1) return
+            view.shift(dx, dy); last = IntArray(0)
+            if (detecting && dy != 0 && prefs().getInt("strip", 0) == 1) e.source?.let { n ->
+                val q = Rect(); n.getBoundsInScreen(q)
+                val r = RectF(q)
+                if (dy > 0) r.top = maxOf(r.top, r.bottom - dy) else r.bottom = minOf(r.bottom, r.top - dy)
+                view.add(r)
+            }
+        } else if (e.packageName != packageName) last = IntArray(0)
     }
     override fun onInterrupt() {}
-    override fun onDestroy() { running = false; main.removeCallbacksAndMessages(null); super.onDestroy() }
+    override fun onDestroy() { on = false; running = false; main.removeCallbacksAndMessages(null); super.onDestroy() }
 
     private class Boxes(c: android.content.Context) : View(c) {
         private var boxes = emptyList<RectF>()
-        private val paint = Paint().apply { color = Color.rgb(60, 60, 60) }
-        fun show(b: List<RectF>) { boxes = b; invalidate() }
-        fun shift(dx: Int, dy: Int) {
-            if (dx == -1 && dy == -1) return
-            boxes.forEach { it.offset(-dx.toFloat(), -dy.toFloat()) }; invalidate()
-        }
+        private var tiny: Bitmap? = null
+        private val area = RectF()
+        private val paint = Paint().apply { isFilterBitmap = false }
+        fun show(b: List<RectF>, t: Bitmap? = null, a: Rect? = null) { boxes = b; tiny = t; a?.let { area.set(it) }; invalidate() }
+        fun add(r: RectF) { boxes = boxes + r; invalidate() }
+        fun shift(dx: Int, dy: Int) { boxes.forEach { it.offset(-dx.toFloat(), -dy.toFloat()) }; invalidate() }
         override fun onDraw(c: Canvas) {
             val at = IntArray(2).also { getLocationOnScreen(it) }
-            boxes.forEach { c.drawRect(it.left - at[0], it.top - at[1], it.right - at[0], it.bottom - at[1], paint) }
+            c.translate(-at[0].toFloat(), -at[1].toFloat())
+            val style = context.prefs().getInt("style", 0)
+            paint.color = intArrayOf(Color.rgb(60, 60, 60), Color.BLACK, Color.WHITE, Color.rgb(60, 60, 60))[style]
+            val t = tiny
+            for (b in boxes) {
+                c.drawRect(b, paint)
+                if (style == 3 && t != null) {
+                    val sx = t.width / area.width(); val sy = t.height / area.height()
+                    c.drawBitmap(t, Rect(((b.left - area.left) * sx).toInt(), ((b.top - area.top) * sy).toInt(),
+                        ceil((b.right - area.left) * sx).toInt(), ceil((b.bottom - area.top) * sy).toInt()), b, paint)
+                }
+            }
         }
     }
 }
