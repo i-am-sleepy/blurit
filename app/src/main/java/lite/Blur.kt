@@ -61,11 +61,12 @@ class Blur : AccessibilityService() {
                     }
                 } finally { next(maxOf(30, 340 - (SystemClock.uptimeMillis() - start))) }
             }
-            override fun onFailure(e: Int) = next(400)
+            override fun onFailure(e: Int) {
+                if (e != ERROR_TAKE_SCREENSHOT_INTERVAL_TIME_SHORT) main.post { view.show(emptyList()); last = IntArray(0) }
+                next(400)
+            }
         })
     }
-
-    private class Det(val r: RectF, val score: Float, val male: Boolean)
 
     private fun detect(px: IntArray): List<RectF> {
         val n = W * H
@@ -74,31 +75,20 @@ class Blur : AccessibilityService() {
             val p = px[i]
             f[i] = (p shr 16 and 255) / 255f; f[n + i] = (p shr 8 and 255) / 255f; f[2 * n + i] = (p and 255) / 255f
         }
-        val all = ArrayList<Det>()
+        // Boxes are opaque and one colour, so overlaps need no de-duplication.
+        val found = ArrayList<RectF>()
         OnnxTensor.createTensor(env, FloatBuffer.wrap(f), longArrayOf(1, 3, H.toLong(), W.toLong())).use { t ->
             net.run(mapOf("images" to t)).use { res ->
                 @Suppress("UNCHECKED_CAST")
                 val o = (res[0].value as Array<Array<FloatArray>>)[0]
                 for (i in o[0].indices) {
-                    val fem = maxOf(o[5][i], o[6][i])
-                    val man = maxOf(o[7][i], o[8][i])
-                    val s = maxOf(o[4][i], fem, man)
-                    if (s < 0.18f) continue
-                    val x = o[0][i]; val y = o[1][i]; val w = o[2][i] / 2; val h = o[3][i] / 2
-                    all.add(Det(RectF(x - w, y - h, x + w, y + h), s, man > 0.3f && man > fem * 2))
+                    if (o[4][i] < 0.25f) continue
+                    val x = o[0][i]; val y = o[1][i]; val w = o[2][i] * 0.54f; val h = o[3][i] * 0.52f
+                    found.add(RectF(x - w, y - h, x + w, y + h))
                 }
             }
         }
-        all.sortByDescending { it.score }
-        val kept = ArrayList<Det>()
-        for (d in all) if (kept.none { iou(it.r, d.r) > 0.5f }) kept.add(d)
-        return kept.filter { !it.male }.map { it.r }
-    }
-
-    private fun iou(a: RectF, b: RectF): Float {
-        val i = maxOf(0f, minOf(a.right, b.right) - maxOf(a.left, b.left)) *
-            maxOf(0f, minOf(a.bottom, b.bottom) - maxOf(a.top, b.top))
-        return i / (a.width() * a.height() + b.width() * b.height() - i)
+        return found
     }
 
     override fun onAccessibilityEvent(e: AccessibilityEvent) {

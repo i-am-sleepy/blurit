@@ -1,5 +1,7 @@
+import java.util.Properties
+
 plugins { id("com.android.application") }
-val ks = java.util.Properties().apply { rootProject.file("keystore.properties").inputStream().use { load(it) } }
+val ks = Properties().apply { rootProject.file("keystore.properties").inputStream().use { load(it) } }
 android {
     namespace = "lite"
     compileSdk = 36

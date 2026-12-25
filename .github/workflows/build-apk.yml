@@ -41,7 +41,7 @@ jobs:
         run: |
           pip install -q torch torchvision --index-url https://download.pytorch.org/whl/cpu
           pip install -q ultralytics onnx onnxslim onnxruntime
-          curl -sLO https://github.com/ultralytics/assets/releases/download/v8.3.0/yolov8n-oiv7.pt
+          curl -sLO https://github.com/ultralytics/assets/releases/download/v8.3.0/yolo11n.pt
           mkdir -p app/src/main/assets
           python tools/export.py
 
