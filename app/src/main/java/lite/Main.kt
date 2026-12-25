@@ -36,7 +36,7 @@ class Main : Activity() {
         choice("Style", "style", "Grey", "Black", "White", "Pixelate")
         choice("Check speed", "speed", "Fast", "Balanced", "Battery saver")
         choice("Cover new area while scrolling", "strip", "Off", "On")
-        choice("Protected screens", "secure", "Cover pictures", "Cover whole screen if no pictures found", "Leave alone")
+        choice("Protected screens (other apps)", "secure2", "Leave alone", "Cover pictures", "Cover whole screen if no pictures found")
         list.addView(TextView(this).apply { text = "Per app (tap to change)"; textSize = 18f })
         packageManager.queryIntentActivities(Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER), 0)
             .map { it.activityInfo.packageName to it.loadLabel(packageManager).toString() }

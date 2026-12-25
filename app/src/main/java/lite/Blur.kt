@@ -66,8 +66,8 @@ class Blur : AccessibilityService() {
                 try { analyse(s, area) } finally { next(maxOf(30, wait - (SystemClock.uptimeMillis() - start))) }
             }
             override fun onFailure(e: Int) {
-                val secure = p.getInt("secure", 0)
-                if (e == ERROR_TAKE_SCREENSHOT_SECURE_WINDOW && secure != 2) cover(root, area, secure == 1)
+                val secure = p.getInt("secure2", 0)
+                if (e == ERROR_TAKE_SCREENSHOT_SECURE_WINDOW && secure != 0) cover(root, area, secure == 2)
                 else {
                     if (e != ERROR_TAKE_SCREENSHOT_INTERVAL_TIME_SHORT) main.post { clear() }
                     next(400)
@@ -81,13 +81,18 @@ class Blur : AccessibilityService() {
         val found = ArrayList<RectF>()
         val smallest = 28 * resources.displayMetrics.density
         var budget = 800
-        var secret = false
+        var secret = root.packageName == "com.android.systemui" // fingerprint and PIN prompts
+        val digits = HashSet<Char>()
         val info = StringBuilder("${root.packageName}\n")
         fun walk(n: AccessibilityNodeInfo) {
             if (budget-- <= 0 || !n.isVisibleToUser) return
             if (n.isPassword) secret = true
             val id = n.viewIdResourceName?.substringAfter('/')?.lowercase() ?: ""
             val name = "${n.className} $id".lowercase()
+            if (listOf("fingerprint", "biometric", "passcode", "password", "keypad", "numpad", "pinpad", "pin_pad",
+                    "pin_entry", "pinentry", "lockpattern", "lock_pattern", "unlock", "credential").any { it in name }) secret = true
+            val label = (n.text ?: n.contentDescription)?.toString()
+            if (label != null && label.length == 1 && label[0] in '1'..'9') digits.add(label[0])
             val r = Rect().also { n.getBoundsInScreen(it) }
             info.append("${n.className?.toString()?.substringAfterLast('.')} $id ${r.toShortString()} ${n.childCount}\n")
             val picture = n.childCount == 0 && !name.contains("button") &&
@@ -100,7 +105,7 @@ class Blur : AccessibilityService() {
         }
         walk(root)
         if (found.isEmpty() && wholeIfNone) found.add(RectF(area))
-        if (secret) found.clear() // never cover a password screen
+        if (secret || digits.size == 9) found.clear() // never cover a verification screen
         dump = info.toString()
         last = IntArray(0)
         main.post { view.show(found) }
