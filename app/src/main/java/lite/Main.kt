@@ -33,6 +33,8 @@ class Main : Activity() {
         choice("Style", "style", "Grey", "Black", "White", "Pixelate")
         choice("Box size", "size", "Normal", "Tight", "Large")
         header("Detection")
+        choice("Model", "model", "Standard", "Faster (smaller input)", "Lightest (YOLOX-Nano)")
+        row("Last detection took ${Blur.ms} ms", "Use an app, come back and compare. Tap to refresh") { build() }
         choice("Sensitivity", "sens", "Normal", "High", "Low")
         choice("Check speed", "speed", "Fast", "Balanced", "Battery saver")
         choice("Cover new area while scrolling", "strip", "Off", "On")
@@ -46,7 +48,7 @@ class Main : Activity() {
                 "Blurit", Icon.createWithResource(this, R.drawable.tile), mainExecutor) {}
         }
         row("Copy screen info", "For reporting a wrongly covered or missed spot") {
-            getSystemService(ClipboardManager::class.java).setPrimaryClip(ClipData.newPlainText("screen", Blur.dump))
+            getSystemService(ClipboardManager::class.java).setPrimaryClip(ClipData.newPlainText("screen", Blur.note + "\n" + Blur.dump))
         }
         setContentView(ScrollView(this).apply { fitsSystemWindows = true; addView(list) })
     }

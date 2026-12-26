@@ -28,9 +28,13 @@ class Blur : AccessibilityService() {
     @Volatile private var idle = 0
     @Volatile private var shown = false
     private var misses = 0
+    private var nano: OrtSession? = null
+    // Maps node coordinates to the screen; differs from identity only for shrunken (mini) windows.
+    @Volatile private var toScreen = Matrix()
+    @Volatile private var model = 0
     private var covered = emptyList<RectF>()
 
-    companion object { @Volatile var on = false; @Volatile var dump = "" }
+    companion object { @Volatile var on = false; @Volatile var dump = ""; @Volatile var note = ""; @Volatile var ms = 0L }
     private fun locked() = getSystemService(android.app.KeyguardManager::class.java).isKeyguardLocked
 
     override fun onServiceConnected() {
@@ -62,7 +66,12 @@ class Blur : AccessibilityService() {
         detecting = false
         if (root == null || pkg == packageName || mode == 1 || locked() || p.getBoolean("paused", false) ||
             !getSystemService(PowerManager::class.java).isInteractive) { clear(); return next(600) }
-        val area = Rect().also { root.getBoundsInScreen(it) }
+        val inner = Rect().also { root.getBoundsInScreen(it) }
+        val win = Rect().also { r -> windows.firstOrNull { it.id == root.windowId }?.getBoundsInScreen(r) }
+        val scaled = win.width() > 0 && kotlin.math.abs(win.width() - inner.width()) > inner.width() / 50
+        val area = if (scaled) win else inner
+        toScreen = Matrix().apply { setRectToRect(RectF(inner), RectF(area), Matrix.ScaleToFit.FILL) }
+        if (scaled || win.height() < resources.displayMetrics.heightPixels * 0.85f) note = "$pkg window=$win content=$inner"
         if (mode == 3) return cover(root, area, false)
         detecting = true
         val wait = longArrayOf(340, 600, 1200)[p.getInt("speed", 0)]
@@ -115,6 +124,7 @@ class Blur : AccessibilityService() {
         walk(root)
         if (found.isEmpty() && wholeIfNone) found.add(RectF(area))
         if (secret || digits.size == 9) found.clear() // never cover a verification screen
+        found.forEach { if (it != RectF(area)) toScreen.mapRect(it) }
         dump = info.toString()
         last = IntArray(0)
         val same = found == covered; covered = found
@@ -125,7 +135,9 @@ class Blur : AccessibilityService() {
     private fun analyse(s: ScreenshotResult, area: Rect) {
         val buffer = s.hardwareBuffer
         val wide = area.width() > area.height()
-        W = if (wide) 576 else 256; H = if (wide) 256 else 576
+        model = prefs().getInt("model", 0)
+        val short = if (model == 0) 256 else 192; val long = if (model == 0) 576 else 416
+        W = if (wide) long else short; H = if (wide) short else long
         val soft = Bitmap.wrapHardwareBuffer(buffer, s.colorSpace)!!.copy(Bitmap.Config.ARGB_8888, false)
         buffer.close()
         val small = Bitmap.createScaledBitmap(soft, W, H, true)
@@ -134,14 +146,19 @@ class Blur : AccessibilityService() {
         if (!changed(px)) { idle++; return }
         idle = 0
         last = px
+        val t0 = SystemClock.uptimeMillis()
         val found = detect(px).map { RectF(
             area.left + it.left * area.width() / W, area.top + it.top * area.height() / H,
-            area.left + it.right * area.width() / W, area.top + it.bottom * area.height() / H) }
+            area.left + it.right * area.width() / W, area.top + it.bottom * area.height() / H).apply { intersect(RectF(area)) } }
+        ms = SystemClock.uptimeMillis() - t0
         if (found.isEmpty() && shown && misses++ == 0) { last = IntArray(0); return } // ride out one missed frame
         misses = 0; shown = found.isNotEmpty()
         val tiny = Bitmap.createScaledBitmap(small, W / 10, H / 10, true)
         main.post { view.show(found, tiny, area) }
     }
+
+    private fun light() = nano ?: env.createSession(assets.open("nano.onnx").readBytes(), OrtSession.SessionOptions().apply {
+        setIntraOpNumThreads(2); addConfigEntry("session.intra_op.allow_spinning", "0") }).also { nano = it }
 
     // Ignores tiny changes (clock, cursor) so the model only runs when something real moved.
     private fun changed(px: IntArray): Boolean {
@@ -157,17 +174,29 @@ class Blur : AccessibilityService() {
         val sens = floatArrayOf(0.25f, 0.15f, 0.4f)[prefs().getInt("sens", 0)]
         val grow = floatArrayOf(0.54f, 0.5f, 0.65f)[prefs().getInt("size", 0)]
         val f = input
+        f.clear(); f.limit(n * 3)
+        val yx = model == 2
         for (i in 0 until n) {
             val p = px[i]
-            f.put(i, (p shr 16 and 255) / 255f); f.put(n + i, (p shr 8 and 255) / 255f); f.put(2 * n + i, (p and 255) / 255f)
+            if (yx) { f.put(i, (p and 255).toFloat()); f.put(n + i, (p shr 8 and 255).toFloat()); f.put(2 * n + i, (p shr 16 and 255).toFloat()) }
+            else { f.put(i, (p shr 16 and 255) / 255f); f.put(n + i, (p shr 8 and 255) / 255f); f.put(2 * n + i, (p and 255) / 255f) }
         }
         // Boxes are opaque and one colour, so overlaps need no de-duplication.
         val found = ArrayList<RectF>()
         OnnxTensor.createTensor(env, f, longArrayOf(1, 3, H.toLong(), W.toLong())).use { t ->
-            net.run(mapOf("images" to t)).use { res ->
+            (if (yx) light() else net).run(mapOf("images" to t)).use { res ->
                 @Suppress("UNCHECKED_CAST")
                 val o = (res[0].value as Array<Array<FloatArray>>)[0]
-                for (i in o[0].indices) {
+                if (yx) {
+                    var i = 0
+                    for (s in intArrayOf(8, 16, 32)) for (gy in 0 until H / s) for (gx in 0 until W / s) {
+                        val a = o[i++]
+                        if (a[4] * a[5] < sens) continue
+                        val x = (a[0] + gx) * s; val y = (a[1] + gy) * s
+                        val w = kotlin.math.exp(a[2]) * s * grow; val h = kotlin.math.exp(a[3]) * s * grow
+                        found.add(RectF(x - w, y - h, x + w, y + h))
+                    }
+                } else for (i in o[0].indices) {
                     if (o[4][i] < sens) continue
                     val x = o[0][i]; val y = o[1][i]; val w = o[2][i] * grow; val h = o[3][i] * grow
                     found.add(RectF(x - w, y - h, x + w, y + h))
@@ -189,6 +218,7 @@ class Blur : AccessibilityService() {
                 val q = Rect(); n.getBoundsInScreen(q)
                 val r = RectF(q)
                 if (dy > 0) r.top = maxOf(r.top, r.bottom - dy) else r.bottom = minOf(r.bottom, r.top - dy)
+                toScreen.mapRect(r)
                 view.add(r)
             }
         } else if (locked()) view.show(emptyList())
